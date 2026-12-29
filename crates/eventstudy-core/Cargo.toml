@@ -6,4 +6,8 @@ license.workspace = true
 authors.workspace = true
 description = "Core pure-Rust corporate finance event study engine (FF5, BHAR, Patell, BMP, Kolari-Pynnonen, Corrado rank, Cowan sign, Calendar-Time Alpha)"
 
+[[example]]
+name = "phd_replication"
+path = "../../examples/phd_replication.rs"
+
 [dependencies]
