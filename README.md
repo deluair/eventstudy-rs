@@ -216,6 +216,84 @@ fn main() -> eventstudy_core::Result<()> {
 
 ---
 
+## Foreign Language Wrappers (Python, R & Stata)
+
+Call the compiled `eventstudy` binary (`cargo build --release`) directly from Python, R, or Stata with **zero extra Rust crates** (no PyO3, extendr, or C plugins) and automatic CSV/JSON marshaling. Each wrapper locates `target/release/eventstudy` automatically, or honors `EVENTSTUDY_BIN=/path/to/eventstudy` (and an explicit binary path argument).
+
+### Python (`wrappers/python/eventstudy_py.py`)
+
+Marshals pandas/polars DataFrames, column dictionaries, row-dict sequences, CSV paths, or separate `(factors, returns, events)` tables and returns frozen dataclasses backed by `numpy.ndarray` series (`daily.tau`, `daily.aar`, `daily.cumulative_aar`, `events.car`, `events.scar`, `events.betas`, `events.bhar`). Requires only `numpy` and Python stdlib.
+
+```python
+import sys
+sys.path.insert(0, "wrappers/python")
+from eventstudy_py import run_event_study, run_calendar_time
+
+res = run_event_study(
+    "benchmarks/data/parity.csv",   # or a pandas DataFrame / dict of arrays
+    model="ff5",
+    est_start=-250,
+    est_end=-11,
+    ev_start=-5,
+    ev_end=5,
+    calendar_time=True,
+)
+print(res.summary())
+print(res.daily.aar.shape, res.events.car.shape, res.events.betas.shape)
+```
+
+Verify with the built-in doctest suite and example runner:
+
+```bash
+python3 wrappers/python/eventstudy_py.py --doctest
+python3 wrappers/python/eventstudy_py.py
+```
+
+### R (`wrappers/r/eventstudy.R`)
+
+Marshals `data.frame` / `data.table` panels via `data.table::fwrite()` (with base `utils::write.csv()` fallback) and parses JSON output with `jsonlite` when installed or an embedded pure base-R RFC-8259 parser otherwise. Returns an S3 `"eventstudy_result"` list containing tidy data frames (`summary`, `tests`, `daily`, `events`) and structured `bhar`, `correlation`, and `calendar_time` components.
+
+```r
+source("wrappers/r/eventstudy.R")
+
+res <- eventstudy(
+  "benchmarks/data/parity.csv",   # or an in-memory data.frame / data.table
+  model = "ff5",
+  est_start = -250L,
+  est_end = -11L,
+  ev_start = -5L,
+  ev_end = 5L,
+  calendar_time = TRUE
+)
+print(res)
+head(res$daily)
+head(res$events)
+```
+
+Also provides `eventstudy_calendar_time(factors, returns, events, ...)` and `eventstudy_demo()`. Run `Rscript wrappers/r/eventstudy.R` for a standalone self-test.
+
+### Stata (`wrappers/stata/eventstudy.ado`)
+
+Exports the active dataset (respecting `[if]` / `[in]`) to a temporary CSV, calls the compiled `eventstudy` binary via `shell`, parses JSON in pure Mata (zero external SSC packages required), and posts all estimates, test statistics, p-values, and matrices into both `e()` and `r()`.
+
+```stata
+adopath ++ "wrappers/stata"
+import delimited "benchmarks/data/parity.csv", clear
+
+eventstudy, model(ff5) calendartime
+ereturn list          // e(caar), e(kp_bmp_t), e(kp_bmp_p), e(kp_rbar), e(ct_alpha), ...
+return list           // mirrored headline scalars in r()
+matrix list e(tests)  // 8x5 table of parametric & non-parametric test statistics
+matrix list e(daily)  // event-window daily AAR, CAAR, and daily test paths
+
+* Custom CRSP/Compustat column names and subsamples:
+eventstudy if year >= 2007, date(caldt) security(permno) return(ret) ///
+    event(ann_flag) rf(rf) mkt(mktrf) smb(smb) hml(hml) ///
+    model(ff3) eststart(-250) estend(-11) evstart(-5) evend(5)
+```
+
+---
+
 ## Numerical Parity, Data Provenance & Local Verification
 
 ### Cross-Engine Parity Summary (Target: `≤ 1e-10`)
@@ -276,6 +354,7 @@ eventstudy-rs/
 │   │   └── tests/              # Core verification & 37 integration/edge-case tests
 │   └── eventstudy-cli/         # Zero-dependency CLI binary (depends only on eventstudy-core)
 ├── benchmarks/                 # Python, R 4.6.2, StataNow 19.5 SE oracles, parity runner, results.json
+├── wrappers/                   # Zero-extra-crate Python (NumPy), R (data.table), & Stata (.ado/Mata) wrappers
 ├── docs/
 │   ├── MATH_SPEC.md            # Complete mathematical specification & academic references
 │   ├── AUDIT_REPORT.md         # Stage 7 adversarial audit & 12 fixed defects
