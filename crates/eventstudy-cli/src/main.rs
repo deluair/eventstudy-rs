@@ -1150,6 +1150,38 @@ fn execute_bench(args: BenchArgs) -> Result<(), EventstudyError> {
         f64::INFINITY
     };
 
+    // Measure 1-thread vs N-thread scaling on the exact same dataset and run count.
+    let threads_1_ms = if threads == 1 {
+        median_ms
+    } else {
+        let mut cfg_1 = config.clone();
+        cfg_1.num_threads = Some(1);
+        let engine_1 = attach_optional_ct(
+            EventStudyEngine::new(cfg_1.clone())?,
+            args.flags.with_calendar_time,
+            &cfg_1,
+        );
+        // One cold warm-up run before timing.
+        let _ = engine_1.run(&data.events, &data.returns, &data.factors)?;
+        let mut t1_runs = Vec::with_capacity(args.runs);
+        for _ in 0..args.runs {
+            let t_run = Instant::now();
+            let _ = engine_1.run(&data.events, &data.returns, &data.factors)?;
+            t1_runs.push(t_run.elapsed().as_secs_f64() * 1000.0);
+        }
+        t1_runs.sort_by(|a, b| a.total_cmp(b));
+        if t1_runs.len() % 2 == 1 {
+            t1_runs[t1_runs.len() / 2]
+        } else {
+            0.5 * (t1_runs[t1_runs.len() / 2 - 1] + t1_runs[t1_runs.len() / 2])
+        }
+    };
+    let scaling_speedup = if median_ms > 0.0 {
+        threads_1_ms / median_ms
+    } else {
+        1.0
+    };
+
     let p = &last_report.parametric;
     let np = &last_report.nonparametric;
     let b = &last_report.bhar;
@@ -1158,7 +1190,7 @@ fn execute_bench(args: BenchArgs) -> Result<(), EventstudyError> {
     let mut s = String::with_capacity(2048);
     let _ = write!(
         s,
-        "{{\"model\":{},\"n_included\":{},\"n_days\":{},\"n_securities\":{},\"threads\":{},\"runs\":{},\"load_ms\":{},\"cold_compute_ms\":{},\"cold_total_ms\":{},\"median_ms\":{},\"mean_ms\":{},\"min_ms\":{},\"max_ms\":{},\"events_per_sec\":{},\"warm_runs_ms\":",
+        "{{\"model\":{},\"n_included\":{},\"n_days\":{},\"n_securities\":{},\"threads\":{},\"runs\":{},\"load_ms\":{},\"cold_compute_ms\":{},\"cold_total_ms\":{},\"median_ms\":{},\"scale_ms_median\":{},\"mean_ms\":{},\"min_ms\":{},\"max_ms\":{},\"events_per_sec\":{},\"threads_scaling\":{{\"threads_1_ms\":{},\"threads_n_ms\":{},\"threads_n\":{},\"speedup_x\":{}}},\"warm_runs_ms\":",
         json_escape_string(last_report.config.model.name()),
         last_report.n_included,
         data.factors.n_days(),
@@ -1169,10 +1201,15 @@ fn execute_bench(args: BenchArgs) -> Result<(), EventstudyError> {
         json_format_f64(cold_compute_ms),
         json_format_f64(cold_total_ms),
         json_format_f64(median_ms),
+        json_format_f64(median_ms),
         json_format_f64(mean_ms),
         json_format_f64(min_ms),
         json_format_f64(max_ms),
         json_format_f64(events_per_sec),
+        json_format_f64(threads_1_ms),
+        json_format_f64(median_ms),
+        threads,
+        json_format_f64(scaling_speedup),
     );
     push_f64_array(&mut s, &warm_runs_ms);
     let _ = write!(

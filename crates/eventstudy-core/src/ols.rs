@@ -77,6 +77,8 @@ pub(crate) struct PreparedFactors {
     pub mkt_raw: Vec<f64>,
     /// `1` if all required factor values on day `t` are finite, else `0`.
     pub valid: Vec<u8>,
+    /// Inclusive prefix sum of `valid` (`len == n_days + 1`) for O(1) contiguous window checks.
+    pub valid_prefix: Vec<u32>,
 }
 
 impl PreparedFactors {
@@ -90,11 +92,13 @@ impl PreparedFactors {
         let mut rf = vec![0.0_f64; n_days];
         let mut mkt_raw = vec![0.0_f64; n_days];
         let mut valid = vec![0_u8; n_days];
+        let mut valid_prefix = vec![0_u32; n_days + 1];
         let mut row_buf = Vec::with_capacity(k);
 
         for t in 0..n_days {
             if let Some(meta) = extract_factor_row(model, t, factors, &mut row_buf) {
                 valid[t] = 1;
+                valid_prefix[t + 1] = valid_prefix[t] + 1;
                 rf[t] = meta.rf;
                 mkt_raw[t] = meta.mkt_raw;
                 if k > 0 {
@@ -103,6 +107,8 @@ impl PreparedFactors {
                         x_cols[c * n_days + t] = xv;
                     }
                 }
+            } else {
+                valid_prefix[t + 1] = valid_prefix[t];
             }
         }
 
@@ -115,7 +121,14 @@ impl PreparedFactors {
             rf,
             mkt_raw,
             valid,
+            valid_prefix,
         })
+    }
+
+    #[inline]
+    pub(crate) fn all_valid(&self, start: usize, end_inclusive: usize) -> bool {
+        let len = (end_inclusive - start + 1) as u32;
+        self.valid_prefix[end_inclusive + 1] - self.valid_prefix[start] == len
     }
 
     #[inline]

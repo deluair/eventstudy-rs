@@ -427,6 +427,256 @@ pub fn axpy_centered_unrolled4(y: &mut [f64], alpha: f64, x: &[f64], mean: f64) 
     }
 }
 
+/// Branch-free 4x-unrolled IEEE-754 finiteness check (`false` on any `NaN` or `±inf`).
+#[inline]
+pub(crate) fn all_finite_unrolled4(xs: &[f64]) -> bool {
+    const EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+    let (chunks, rem) = xs.as_chunks::<4>();
+    for &[x0, x1, x2, x3] in chunks {
+        let bad = ((x0.to_bits() & EXP_MASK) == EXP_MASK)
+            | ((x1.to_bits() & EXP_MASK) == EXP_MASK)
+            | ((x2.to_bits() & EXP_MASK) == EXP_MASK)
+            | ((x3.to_bits() & EXP_MASK) == EXP_MASK);
+        if bad {
+            return false;
+        }
+    }
+    rem.iter().all(|x| (x.to_bits() & EXP_MASK) != EXP_MASK)
+}
+
+/// Branch-free 4x-unrolled in-place vector addition `y[i] += x[i]`.
+#[inline]
+pub fn add_unrolled4(y: &mut [f64], x: &[f64]) {
+    debug_assert_eq!(y.len(), x.len());
+    let (cy, ry) = y.as_chunks_mut::<4>();
+    let (cx, rx) = x.as_chunks::<4>();
+    for (yd, &[x0, x1, x2, x3]) in cy.iter_mut().zip(cx.iter()) {
+        yd[0] += x0;
+        yd[1] += x1;
+        yd[2] += x2;
+        yd[3] += x3;
+    }
+    for (yd, &xs) in ry.iter_mut().zip(rx.iter()) {
+        *yd += xs;
+    }
+}
+
+/// Fused single-pass 4x-unrolled `(sum(x_i), sum(x_i^2))`.
+#[inline]
+pub fn sum_and_sum_sq_unrolled4(xs: &[f64]) -> (f64, f64) {
+    let (chunks, rem_slice) = xs.as_chunks::<4>();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut q0, mut q1, mut q2, mut q3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for &[x0, x1, x2, x3] in chunks {
+        s0 += x0;
+        s1 += x1;
+        s2 += x2;
+        s3 += x3;
+        q0 += x0 * x0;
+        q1 += x1 * x1;
+        q2 += x2 * x2;
+        q3 += x3 * x3;
+    }
+    let mut rem_s = 0.0_f64;
+    let mut rem_q = 0.0_f64;
+    for &v in rem_slice {
+        rem_s += v;
+        rem_q += v * v;
+    }
+    (
+        ((s0 + s1) + (s2 + s3)) + rem_s,
+        ((q0 + q1) + (q2 + q3)) + rem_q,
+    )
+}
+
+/// Single-pass 4x-unrolled shifted `(mean, M2, M3)` around an approximate mean `m0`
+/// using exact parallel-axis identities, returning `None` if cancellation exceeds 1 bit
+/// or values fall outside safe unscaled floating-point bounds.
+#[inline]
+pub fn moments_from_approx_mean_unrolled4(xs: &[f64], m0: f64) -> Option<(f64, f64, f64)> {
+    let n = xs.len();
+    if n < 2 || !m0.is_finite() {
+        return None;
+    }
+    let nf = n as f64;
+    let (chunks, rem_slice) = xs.as_chunks::<4>();
+    let (mut c0, mut c1, mut c2, mut c3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut s2_0, mut s2_1, mut s2_2, mut s2_3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut s3_0, mut s3_1, mut s3_2, mut s3_3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for &[x0, x1, x2, x3] in chunks {
+        let d0 = x0 - m0;
+        let d1 = x1 - m0;
+        let d2 = x2 - m0;
+        let d3 = x3 - m0;
+        c0 += d0;
+        c1 += d1;
+        c2 += d2;
+        c3 += d3;
+        let q0 = d0 * d0;
+        let q1 = d1 * d1;
+        let q2 = d2 * d2;
+        let q3 = d3 * d3;
+        s2_0 += q0;
+        s2_1 += q1;
+        s2_2 += q2;
+        s2_3 += q3;
+        s3_0 += q0 * d0;
+        s3_1 += q1 * d1;
+        s3_2 += q2 * d2;
+        s3_3 += q3 * d3;
+    }
+    let (mut rem_c, mut rem_s2, mut rem_s3) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for &v in rem_slice {
+        let d = v - m0;
+        let q = d * d;
+        rem_c += d;
+        rem_s2 += q;
+        rem_s3 += q * d;
+    }
+    let sum_d = ((c0 + c1) + (c2 + c3)) + rem_c;
+    let sum_d2 = ((s2_0 + s2_1) + (s2_2 + s2_3)) + rem_s2;
+    let sum_d3 = ((s3_0 + s3_1) + (s3_2 + s3_3)) + rem_s3;
+    if !sum_d.is_finite() || !sum_d2.is_finite() || !sum_d3.is_finite() || sum_d2 <= 0.0 {
+        return None;
+    }
+    let delta = sum_d / nf;
+    let m2 = sum_d2 - sum_d * delta;
+    if m2 <= 0.5 * sum_d2 {
+        return None;
+    }
+    let mean = m0 + delta;
+    let m3 = sum_d3 - 3.0 * delta * sum_d2 + 2.0 * nf * delta * delta * delta;
+    if !mean.is_finite() || !m3.is_finite() {
+        return None;
+    }
+    Some((mean, m2, m3))
+}
+
+/// Register-blocked 4-vector inner product `[a' y0, a' y1, a' y2, a' y3]` loading `a`
+/// once per tile and issuing 4 independent FMA-friendly chains.
+#[inline]
+pub fn dot4_unrolled4(a: &[f64], y0: &[f64], y1: &[f64], y2: &[f64], y3: &[f64]) -> [f64; 4] {
+    let n = a.len();
+    debug_assert_eq!(y0.len(), n);
+    debug_assert_eq!(y1.len(), n);
+    debug_assert_eq!(y2.len(), n);
+    debug_assert_eq!(y3.len(), n);
+    let (ca, ra) = a.as_chunks::<4>();
+    let (c0, r0) = y0.as_chunks::<4>();
+    let (c1, r1) = y1.as_chunks::<4>();
+    let (c2, r2) = y2.as_chunks::<4>();
+    let (c3, r3) = y3.as_chunks::<4>();
+
+    let (mut a0_0, mut a0_1, mut a0_2, mut a0_3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut a1_0, mut a1_1, mut a1_2, mut a1_3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut a2_0, mut a2_1, mut a2_2, mut a2_3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut a3_0, mut a3_1, mut a3_2, mut a3_3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+
+    for ((((av, v0), v1), v2), v3) in ca
+        .iter()
+        .zip(c0.iter())
+        .zip(c1.iter())
+        .zip(c2.iter())
+        .zip(c3.iter())
+    {
+        a0_0 += av[0] * v0[0];
+        a0_1 += av[1] * v0[1];
+        a0_2 += av[2] * v0[2];
+        a0_3 += av[3] * v0[3];
+
+        a1_0 += av[0] * v1[0];
+        a1_1 += av[1] * v1[1];
+        a1_2 += av[2] * v1[2];
+        a1_3 += av[3] * v1[3];
+
+        a2_0 += av[0] * v2[0];
+        a2_1 += av[1] * v2[1];
+        a2_2 += av[2] * v2[2];
+        a2_3 += av[3] * v2[3];
+
+        a3_0 += av[0] * v3[0];
+        a3_1 += av[1] * v3[1];
+        a3_2 += av[2] * v3[2];
+        a3_3 += av[3] * v3[3];
+    }
+
+    let (mut t0, mut t1, mut t2, mut t3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for (i, &av) in ra.iter().enumerate() {
+        t0 += av * r0[i];
+        t1 += av * r1[i];
+        t2 += av * r2[i];
+        t3 += av * r3[i];
+    }
+
+    [
+        ((a0_0 + a0_1) + (a0_2 + a0_3)) + t0,
+        ((a1_0 + a1_1) + (a1_2 + a1_3)) + t1,
+        ((a2_0 + a2_1) + (a2_2 + a2_3)) + t2,
+        ((a3_0 + a3_1) + (a3_2 + a3_3)) + t3,
+    ]
+}
+
+/// Register-blocked 4-vector AXPY update `y_e[i] += alpha_e * x[i]` loading `x` once per tile.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn axpy4_unrolled4(
+    y0: &mut [f64],
+    y1: &mut [f64],
+    y2: &mut [f64],
+    y3: &mut [f64],
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    b3: f64,
+    x: &[f64],
+) {
+    let n = x.len();
+    debug_assert_eq!(y0.len(), n);
+    debug_assert_eq!(y1.len(), n);
+    debug_assert_eq!(y2.len(), n);
+    debug_assert_eq!(y3.len(), n);
+    let (cx, rx) = x.as_chunks::<4>();
+    let (c0, r0) = y0.as_chunks_mut::<4>();
+    let (c1, r1) = y1.as_chunks_mut::<4>();
+    let (c2, r2) = y2.as_chunks_mut::<4>();
+    let (c3, r3) = y3.as_chunks_mut::<4>();
+
+    for ((((xv, v0), v1), v2), v3) in cx
+        .iter()
+        .zip(c0.iter_mut())
+        .zip(c1.iter_mut())
+        .zip(c2.iter_mut())
+        .zip(c3.iter_mut())
+    {
+        v0[0] += b0 * xv[0];
+        v0[1] += b0 * xv[1];
+        v0[2] += b0 * xv[2];
+        v0[3] += b0 * xv[3];
+
+        v1[0] += b1 * xv[0];
+        v1[1] += b1 * xv[1];
+        v1[2] += b1 * xv[2];
+        v1[3] += b1 * xv[3];
+
+        v2[0] += b2 * xv[0];
+        v2[1] += b2 * xv[1];
+        v2[2] += b2 * xv[2];
+        v2[3] += b2 * xv[3];
+
+        v3[0] += b3 * xv[0];
+        v3[1] += b3 * xv[1];
+        v3[2] += b3 * xv[2];
+        v3[3] += b3 * xv[3];
+    }
+
+    for (i, &xv) in rx.iter().enumerate() {
+        r0[i] += b0 * xv;
+        r1[i] += b1 * xv;
+        r2[i] += b2 * xv;
+        r3[i] += b3 * xv;
+    }
+}
+
 /// Branch-free 4x-unrolled in-place vector scaling `y[i] *= alpha`.
 #[inline]
 pub fn scale_unrolled4(y: &mut [f64], alpha: f64) {
@@ -599,6 +849,473 @@ pub struct OlsSolution {
     pub condition_proxy: f64,
 }
 
+/// Reusable factorized column-pivoted Householder QR basis for a cohort of events
+/// sharing the exact same `m x k` estimation-window design matrix `X`.
+///
+/// Stores explicit thin orthonormal `Q` (`k * m`, column-major) and original `X` (`k * m`,
+/// column-major) so batched OLS solves reduce from `O(m k^2)` Householder factorizations
+/// to cache-blocked 4-event `Q^T Y` projections and `R` back-substitutions.
+#[derive(Debug, Clone)]
+pub(crate) struct CohortQrFactor {
+    pub(crate) m: usize,
+    pub(crate) k: usize,
+    pub(crate) x_col: Vec<f64>,
+    pub(crate) q_col: Vec<f64>,
+    pub(crate) r_mat: Matrix,
+    pub(crate) perm: Vec<usize>,
+    pub(crate) xtx_inv: Matrix,
+    pub(crate) condition_proxy: f64,
+}
+
+/// Per-batch reusable scratch buffers for [`CohortQrFactor`] solves (zero inner-loop allocations).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CohortSolveScratch {
+    c: [Vec<f64>; 4],
+    theta_perm: Vec<f64>,
+}
+
+impl CohortSolveScratch {
+    pub(crate) fn with_capacity(k: usize) -> Self {
+        Self {
+            c: [vec![0.0; k], vec![0.0; k], vec![0.0; k], vec![0.0; k]],
+            theta_perm: vec![0.0; k],
+        }
+    }
+
+    #[inline]
+    fn ensure_len(&mut self, k: usize) {
+        if self.theta_perm.len() < k {
+            for buf in &mut self.c {
+                buf.resize(k, 0.0);
+            }
+            self.theta_perm.resize(k, 0.0);
+        }
+    }
+}
+
+/// Scalar summary fields computed by a batched [`CohortQrFactor`] solve.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CohortFitScalars {
+    pub(crate) sse: f64,
+    pub(crate) sigma_sq: f64,
+    pub(crate) r_squared: f64,
+    pub(crate) adj_r_squared: f64,
+}
+
+/// Computes `(X'X)^(-1) = P R^(-1) R^(-T) P'` using caller-provided workspace buffers.
+fn invert_r_into_xtx_inv(
+    r_data: &[f64],
+    k: usize,
+    perm: &[usize],
+    r_inv_flat: &mut Vec<f64>,
+    e_col: &mut Vec<f64>,
+    sol_col: &mut Vec<f64>,
+) -> Result<Matrix> {
+    r_inv_flat.clear();
+    r_inv_flat.resize(k * k, 0.0);
+    e_col.clear();
+    e_col.resize(k, 0.0);
+    sol_col.clear();
+    sol_col.resize(k, 0.0);
+
+    for col in 0..k {
+        e_col.fill(0.0);
+        e_col[col] = 1.0;
+        solve_upper_triangular_into(r_data, k, e_col, sol_col)?;
+        for row in 0..=col {
+            r_inv_flat[row * k + col] = sol_col[row];
+        }
+    }
+
+    let mut xtx_inv = Matrix::zeros(k, k)?;
+    for i in 0..k {
+        let orig_i = perm[i];
+        for j in i..k {
+            let orig_j = perm[j];
+            let val = dot_unrolled4(
+                &r_inv_flat[i * k + j..i * k + k],
+                &r_inv_flat[j * k + j..j * k + k],
+            );
+            xtx_inv.data[orig_i * k + orig_j] = val;
+            xtx_inv.data[orig_j * k + orig_i] = val;
+        }
+    }
+    Ok(xtx_inv)
+}
+
+/// Runs column-pivoted Householder QR in-place on `a_col` (`k * m`, column-major),
+/// returning `(r_mat, perm, taus, diag_condition_ratio)`.
+fn factor_pivoted_householder_col_major(
+    a_col: &mut [f64],
+    m: usize,
+    k: usize,
+    rank_tol: Option<f64>,
+    col_norms_sq: &mut Vec<f64>,
+    taus: &mut Vec<f64>,
+    perm: &mut Vec<usize>,
+) -> Result<(Matrix, f64)> {
+    col_norms_sq.clear();
+    col_norms_sq.resize(k, 0.0);
+    taus.clear();
+    taus.resize(k, 0.0);
+    perm.clear();
+    for c in 0..k {
+        perm.push(c);
+        col_norms_sq[c] = sum_sq_unrolled4(&a_col[c * m..(c + 1) * m]);
+    }
+
+    for j in 0..k {
+        let mut pivot_col = j;
+        let mut max_norm_sq = col_norms_sq[j];
+        for (c, &nsq) in col_norms_sq.iter().enumerate().take(k).skip(j + 1) {
+            if nsq > max_norm_sq {
+                max_norm_sq = nsq;
+                pivot_col = c;
+            }
+        }
+
+        if pivot_col != j {
+            perm.swap(j, pivot_col);
+            col_norms_sq.swap(j, pivot_col);
+            let (left, right) = a_col.split_at_mut(pivot_col * m);
+            left[j * m..(j + 1) * m].swap_with_slice(&mut right[..m]);
+        }
+
+        let (up_to_j, trailing) = a_col.split_at_mut((j + 1) * m);
+        let col_j = &mut up_to_j[j * m..(j + 1) * m];
+
+        let mut max_abs = 0.0_f64;
+        for &v in &col_j[j..m] {
+            let av = v.abs();
+            if av > max_abs {
+                max_abs = av;
+            }
+        }
+
+        if max_abs == 0.0 {
+            taus[j] = 0.0;
+            continue;
+        }
+
+        let inv_max = 1.0 / max_abs;
+        let (norm, is_tail_zero) = if (1e-100..=1e100).contains(&max_abs) {
+            let tail_sq = sum_sq_unrolled4(&col_j[(j + 1)..m]);
+            let x0 = col_j[j];
+            ((x0 * x0 + tail_sq).sqrt(), tail_sq == 0.0)
+        } else {
+            let mut sigma_scaled = 0.0_f64;
+            for &v in &col_j[(j + 1)..m] {
+                let s = v * inv_max;
+                sigma_scaled += s * s;
+            }
+            let x0_scaled = col_j[j] * inv_max;
+            (
+                max_abs * (x0_scaled * x0_scaled + sigma_scaled).sqrt(),
+                sigma_scaled == 0.0,
+            )
+        };
+
+        let x0 = col_j[j];
+        if is_tail_zero {
+            taus[j] = 0.0;
+        } else {
+            let alpha = if x0 <= 0.0 { norm } else { -norm };
+            let v0 = x0 - alpha;
+            let beta = -v0 / alpha;
+            let inv_v0 = 1.0 / v0;
+
+            taus[j] = beta;
+            col_j[j] = alpha;
+            scale_unrolled4(&mut col_j[(j + 1)..m], inv_v0);
+
+            let v_tail = &col_j[(j + 1)..m];
+            for offset_c in 0..(k - j - 1) {
+                let col_c = &mut trailing[offset_c * m..(offset_c + 1) * m];
+                let dot = col_c[j] + dot_unrolled4(v_tail, &col_c[(j + 1)..m]);
+                let scale = beta * dot;
+                col_c[j] -= scale;
+                axpy_unrolled4(&mut col_c[(j + 1)..m], -scale, v_tail);
+            }
+        }
+
+        for offset_c in 0..(k - j - 1) {
+            let col_c = &trailing[offset_c * m..(offset_c + 1) * m];
+            col_norms_sq[j + 1 + offset_c] = sum_sq_unrolled4(&col_c[(j + 1)..m]);
+        }
+    }
+
+    let mut r_mat = Matrix::zeros(k, k)?;
+    for col in 0..k {
+        let col_slice = &a_col[col * m..col * m + k];
+        for row in 0..=col {
+            r_mat.data[row * k + col] = col_slice[row];
+        }
+    }
+
+    let r00 = r_mat.data[0].abs();
+    let r_last = r_mat.data[(k - 1) * k + (k - 1)].abs();
+    let default_tol = (m.max(k) as f64) * f64::EPSILON * 100.0;
+    let rel_tol = rank_tol.unwrap_or(default_tol);
+    let abs_tol = rel_tol * r00;
+    const MAX_COND_PROXY: f64 = 1e12;
+
+    let mut rank = 0usize;
+    if r00 > 0.0 {
+        for j in 0..k {
+            if r_mat.data[j * k + j].abs() > abs_tol {
+                rank += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let diag_condition_ratio = if r00 == 0.0 || r_last == 0.0 {
+        f64::INFINITY
+    } else {
+        r00 / r_last
+    };
+
+    if rank < k || r00 == 0.0 || (rank_tol.is_none() && diag_condition_ratio > MAX_COND_PROXY) {
+        return Err(EventstudyError::SingularDesignMatrix {
+            context: "linalg::solve_ols_qr".to_string(),
+            min_pivot: r_last,
+            tolerance: abs_tol,
+        });
+    }
+
+    Ok((r_mat, diag_condition_ratio))
+}
+
+impl CohortQrFactor {
+    /// Builds a reusable cohort QR factor with explicit thin orthonormal `Q` (`k * m`).
+    pub(crate) fn from_col_major(
+        x_col: Vec<f64>,
+        m: usize,
+        k: usize,
+        rank_tol: Option<f64>,
+    ) -> Result<Self> {
+        if m <= k || k == 0 {
+            return Err(EventstudyError::InsufficientObservations {
+                context: "linalg::CohortQrFactor".to_string(),
+                found: m,
+                required: k + 1,
+            });
+        }
+        let mut a_col = x_col.clone();
+        let mut col_norms_sq = Vec::with_capacity(k);
+        let mut taus = Vec::with_capacity(k);
+        let mut perm = Vec::with_capacity(k);
+        let (r_mat, condition_proxy) = factor_pivoted_householder_col_major(
+            &mut a_col,
+            m,
+            k,
+            rank_tol,
+            &mut col_norms_sq,
+            &mut taus,
+            &mut perm,
+        )?;
+
+        // Accumulate explicit thin orthonormal Q = H_0 * H_1 * ... * H_{k-1} * [I_k; 0].
+        let mut q_col = vec![0.0_f64; k * m];
+        for col in 0..k {
+            q_col[col * m + col] = 1.0;
+        }
+        for j in (0..k).rev() {
+            let tau = taus[j];
+            if tau == 0.0 {
+                continue;
+            }
+            let v_tail = &a_col[j * m + j + 1..(j + 1) * m];
+            for col in j..k {
+                let qc = &mut q_col[col * m..(col + 1) * m];
+                let dot = qc[j] + dot_unrolled4(v_tail, &qc[(j + 1)..m]);
+                let scale = tau * dot;
+                qc[j] -= scale;
+                axpy_unrolled4(&mut qc[(j + 1)..m], -scale, v_tail);
+            }
+        }
+
+        let mut r_inv_flat = Vec::with_capacity(k * k);
+        let mut e_col = Vec::with_capacity(k);
+        let mut sol_col = Vec::with_capacity(k);
+        let xtx_inv = invert_r_into_xtx_inv(
+            &r_mat.data,
+            k,
+            &perm,
+            &mut r_inv_flat,
+            &mut e_col,
+            &mut sol_col,
+        )?;
+
+        Ok(Self {
+            m,
+            k,
+            x_col,
+            q_col,
+            r_mat,
+            perm,
+            xtx_inv,
+            condition_proxy,
+        })
+    }
+
+    /// Solves 4 events sharing this design matrix in a single register-blocked tile.
+    /// `y` contains the 4 response slices of length `m`; `betas` and `residuals` are populated.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_tile4(
+        &self,
+        y: [&[f64]; 4],
+        betas: [&mut Vec<f64>; 4],
+        residuals: [&mut Vec<f64>; 4],
+        scratch: &mut CohortSolveScratch,
+    ) -> Result<[CohortFitScalars; 4]> {
+        let m = self.m;
+        let k = self.k;
+        scratch.ensure_len(k);
+
+        for j in 0..k {
+            let qj = &self.q_col[j * m..(j + 1) * m];
+            let dots = dot4_unrolled4(qj, y[0], y[1], y[2], y[3]);
+            scratch.c[0][j] = dots[0];
+            scratch.c[1][j] = dots[1];
+            scratch.c[2][j] = dots[2];
+            scratch.c[3][j] = dots[3];
+        }
+
+        let [b0, b1, b2, b3] = betas;
+        let [r0, r1, r2, r3] = residuals;
+
+        let beta_sets: [&mut Vec<f64>; 4] = [b0, b1, b2, b3];
+        for e in 0..4 {
+            solve_upper_triangular_into(
+                &self.r_mat.data,
+                k,
+                &scratch.c[e][..k],
+                &mut scratch.theta_perm[..k],
+            )?;
+            beta_sets[e].clear();
+            beta_sets[e].resize(k, 0.0);
+            for (j, &orig_col) in self.perm.iter().enumerate() {
+                beta_sets[e][orig_col] = scratch.theta_perm[j];
+            }
+        }
+
+        r0.clear();
+        r0.extend_from_slice(&y[0][..m]);
+        r1.clear();
+        r1.extend_from_slice(&y[1][..m]);
+        r2.clear();
+        r2.extend_from_slice(&y[2][..m]);
+        r3.clear();
+        r3.extend_from_slice(&y[3][..m]);
+
+        for c in 0..k {
+            let x_c = &self.x_col[c * m..(c + 1) * m];
+            axpy4_unrolled4(
+                r0,
+                r1,
+                r2,
+                r3,
+                -beta_sets[0][c],
+                -beta_sets[1][c],
+                -beta_sets[2][c],
+                -beta_sets[3][c],
+                x_c,
+            );
+        }
+
+        let dof = m - k;
+        let dof_f = dof as f64;
+        let m_minus_1 = (m - 1) as f64;
+        let res_refs: [&[f64]; 4] = [r0, r1, r2, r3];
+        let mut out = [CohortFitScalars {
+            sse: 0.0,
+            sigma_sq: 0.0,
+            r_squared: 0.0,
+            adj_r_squared: 0.0,
+        }; 4];
+
+        for e in 0..4 {
+            let sse = sum_sq_unrolled4(res_refs[e]);
+            let sigma_sq = sse / dof_f;
+            let (_, sst) = mean_and_norm_sq_centered_unrolled4(&y[e][..m]);
+            let (r_squared, adj_r_squared) = if sst > 0.0 {
+                let r2 = 1.0 - sse / sst;
+                let adj = 1.0 - (1.0 - r2) * m_minus_1 / dof_f;
+                (r2, adj)
+            } else {
+                (0.0, 0.0)
+            };
+            out[e] = CohortFitScalars {
+                sse,
+                sigma_sq,
+                r_squared,
+                adj_r_squared,
+            };
+        }
+
+        Ok(out)
+    }
+
+    /// Solves a single event sharing this pre-factorized design matrix.
+    pub(crate) fn solve_single(
+        &self,
+        y: &[f64],
+        betas: &mut Vec<f64>,
+        residuals: &mut Vec<f64>,
+        scratch: &mut CohortSolveScratch,
+    ) -> Result<CohortFitScalars> {
+        let m = self.m;
+        let k = self.k;
+        scratch.ensure_len(k);
+
+        for j in 0..k {
+            let qj = &self.q_col[j * m..(j + 1) * m];
+            scratch.c[0][j] = dot_unrolled4(qj, &y[..m]);
+        }
+
+        solve_upper_triangular_into(
+            &self.r_mat.data,
+            k,
+            &scratch.c[0][..k],
+            &mut scratch.theta_perm[..k],
+        )?;
+        betas.clear();
+        betas.resize(k, 0.0);
+        for (j, &orig_col) in self.perm.iter().enumerate() {
+            betas[orig_col] = scratch.theta_perm[j];
+        }
+
+        residuals.clear();
+        residuals.extend_from_slice(&y[..m]);
+        for (c, &beta_c) in betas.iter().enumerate() {
+            if beta_c != 0.0 {
+                let x_c = &self.x_col[c * m..(c + 1) * m];
+                axpy_unrolled4(residuals, -beta_c, x_c);
+            }
+        }
+
+        let sse = sum_sq_unrolled4(residuals);
+        let dof = m - k;
+        let dof_f = dof as f64;
+        let sigma_sq = sse / dof_f;
+        let (_, sst) = mean_and_norm_sq_centered_unrolled4(&y[..m]);
+        let (r_squared, adj_r_squared) = if sst > 0.0 {
+            let r2 = 1.0 - sse / sst;
+            let adj = 1.0 - (1.0 - r2) * ((m - 1) as f64) / dof_f;
+            (r2, adj)
+        } else {
+            (0.0, 0.0)
+        };
+        Ok(CohortFitScalars {
+            sse,
+            sigma_sq,
+            r_squared,
+            adj_r_squared,
+        })
+    }
+}
+
 /// Reusable contiguous column-major workspace for zero-allocation per-event Householder QR OLS.
 #[derive(Debug, Clone, Default)]
 pub struct OlsWorkspace {
@@ -612,6 +1329,8 @@ pub struct OlsWorkspace {
     col_norms_sq: Vec<f64>,
     /// Householder scalar factors (`k`).
     taus: Vec<f64>,
+    /// Column permutation scratch (`k`).
+    perm_buf: Vec<usize>,
     /// Permuted parameter vector (`k`).
     theta_perm: Vec<f64>,
     /// Flat `K x K` upper-triangular inverse `R^(-1)`.
@@ -633,6 +1352,7 @@ impl OlsWorkspace {
             qty: Vec::with_capacity(max_m),
             col_norms_sq: Vec::with_capacity(k),
             taus: Vec::with_capacity(k),
+            perm_buf: Vec::with_capacity(k),
             theta_perm: Vec::with_capacity(k),
             r_inv_flat: Vec::with_capacity(kk),
             e_col: Vec::with_capacity(k),
@@ -660,137 +1380,16 @@ impl OlsWorkspace {
         self.a_col.clear();
         self.a_col.extend_from_slice(&self.x_orig_col[..mk]);
 
-        self.col_norms_sq.clear();
-        self.col_norms_sq.resize(k, 0.0);
-        self.taus.clear();
-        self.taus.resize(k, 0.0);
-
-        let mut perm = Vec::with_capacity(k);
-        for c in 0..k {
-            perm.push(c);
-            let col_slice = &self.a_col[c * m..(c + 1) * m];
-            self.col_norms_sq[c] = sum_sq_unrolled4(col_slice);
-        }
-
-        for j in 0..k {
-            let mut pivot_col = j;
-            let mut max_norm_sq = self.col_norms_sq[j];
-            for (c, &nsq) in self.col_norms_sq.iter().enumerate().take(k).skip(j + 1) {
-                if nsq > max_norm_sq {
-                    max_norm_sq = nsq;
-                    pivot_col = c;
-                }
-            }
-
-            if pivot_col != j {
-                perm.swap(j, pivot_col);
-                self.col_norms_sq.swap(j, pivot_col);
-                let (left, right) = self.a_col.split_at_mut(pivot_col * m);
-                left[j * m..(j + 1) * m].swap_with_slice(&mut right[..m]);
-            }
-
-            let (up_to_j, trailing) = self.a_col.split_at_mut((j + 1) * m);
-            let col_j = &mut up_to_j[j * m..(j + 1) * m];
-
-            let mut max_abs = 0.0_f64;
-            for &v in &col_j[j..m] {
-                let av = v.abs();
-                if av > max_abs {
-                    max_abs = av;
-                }
-            }
-
-            if max_abs == 0.0 {
-                self.taus[j] = 0.0;
-                continue;
-            }
-
-            let inv_max = 1.0 / max_abs;
-            let (norm, is_tail_zero) = if (1e-100..=1e100).contains(&max_abs) {
-                let tail_sq = sum_sq_unrolled4(&col_j[(j + 1)..m]);
-                let x0 = col_j[j];
-                ((x0 * x0 + tail_sq).sqrt(), tail_sq == 0.0)
-            } else {
-                let mut sigma_scaled = 0.0_f64;
-                for &v in &col_j[(j + 1)..m] {
-                    let s = v * inv_max;
-                    sigma_scaled += s * s;
-                }
-                let x0_scaled = col_j[j] * inv_max;
-                (
-                    max_abs * (x0_scaled * x0_scaled + sigma_scaled).sqrt(),
-                    sigma_scaled == 0.0,
-                )
-            };
-
-            let x0 = col_j[j];
-            if is_tail_zero {
-                self.taus[j] = 0.0;
-            } else {
-                let alpha = if x0 <= 0.0 { norm } else { -norm };
-                let v0 = x0 - alpha;
-                let beta = -v0 / alpha;
-                let inv_v0 = 1.0 / v0;
-
-                self.taus[j] = beta;
-                col_j[j] = alpha;
-                scale_unrolled4(&mut col_j[(j + 1)..m], inv_v0);
-
-                let v_tail = &col_j[(j + 1)..m];
-                for offset_c in 0..(k - j - 1) {
-                    let col_c = &mut trailing[offset_c * m..(offset_c + 1) * m];
-                    let dot = col_c[j] + dot_unrolled4(v_tail, &col_c[(j + 1)..m]);
-                    let scale = beta * dot;
-                    col_c[j] -= scale;
-                    axpy_unrolled4(&mut col_c[(j + 1)..m], -scale, v_tail);
-                }
-            }
-
-            for offset_c in 0..(k - j - 1) {
-                let col_c = &trailing[offset_c * m..(offset_c + 1) * m];
-                self.col_norms_sq[j + 1 + offset_c] = sum_sq_unrolled4(&col_c[(j + 1)..m]);
-            }
-        }
-
-        // Extract upper-triangular R (K x K, row-major).
-        let mut r_mat = Matrix::zeros(k, k)?;
-        for col in 0..k {
-            let col_slice = &self.a_col[col * m..col * m + k];
-            for row in 0..=col {
-                r_mat.data[row * k + col] = col_slice[row];
-            }
-        }
-
-        let r00 = r_mat.data[0].abs();
-        let r_last = r_mat.data[(k - 1) * k + (k - 1)].abs();
-        let default_tol = (m.max(k) as f64) * f64::EPSILON * 100.0;
-        let rel_tol = rank_tol.unwrap_or(default_tol);
-        let abs_tol = rel_tol * r00;
-        const MAX_COND_PROXY: f64 = 1e12;
-
-        let mut rank = 0usize;
-        if r00 > 0.0 {
-            for j in 0..k {
-                if r_mat.data[j * k + j].abs() > abs_tol {
-                    rank += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        let diag_condition_ratio = if r00 == 0.0 || r_last == 0.0 {
-            f64::INFINITY
-        } else {
-            r00 / r_last
-        };
-
-        if rank < k || r00 == 0.0 || (rank_tol.is_none() && diag_condition_ratio > MAX_COND_PROXY) {
-            return Err(EventstudyError::SingularDesignMatrix {
-                context: "linalg::solve_ols_qr".to_string(),
-                min_pivot: r_last,
-                tolerance: abs_tol,
-            });
-        }
+        let (r_mat, diag_condition_ratio) = factor_pivoted_householder_col_major(
+            &mut self.a_col[..mk],
+            m,
+            k,
+            rank_tol,
+            &mut self.col_norms_sq,
+            &mut self.taus,
+            &mut self.perm_buf,
+        )?;
+        let perm = self.perm_buf.clone();
 
         // Apply Q^T to y in-place using contiguous column-major Householder tails.
         self.qty.clear();
@@ -830,8 +1429,7 @@ impl OlsWorkspace {
         let dof = m - k;
         let sigma_sq = sse / (dof as f64);
 
-        let y_mean = mean_two_pass_unrolled4(&y[..m]);
-        let sst = norm_sq_centered_unrolled4(&y[..m], y_mean);
+        let (_, sst) = mean_and_norm_sq_centered_unrolled4(&y[..m]);
         let (r_squared, adj_r_squared) = if sst > 0.0 {
             let r2 = 1.0 - sse / sst;
             let adj = 1.0 - (1.0 - r2) * ((m - 1) as f64) / (dof as f64);
@@ -840,37 +1438,14 @@ impl OlsWorkspace {
             (0.0, 0.0)
         };
 
-        // Compute R^(-1) into reusable flat K x K workspace.
-        self.r_inv_flat.clear();
-        self.r_inv_flat.resize(k * k, 0.0);
-        self.e_col.clear();
-        self.e_col.resize(k, 0.0);
-        self.sol_col.clear();
-        self.sol_col.resize(k, 0.0);
-
-        for col in 0..k {
-            self.e_col.fill(0.0);
-            self.e_col[col] = 1.0;
-            solve_upper_triangular_into(&r_mat.data, k, &self.e_col, &mut self.sol_col)?;
-            for row in 0..=col {
-                self.r_inv_flat[row * k + col] = self.sol_col[row];
-            }
-        }
-
-        let mut xtx_inv = Matrix::zeros(k, k)?;
-        for i in 0..k {
-            let orig_i = perm[i];
-            for j in i..k {
-                let orig_j = perm[j];
-                let start = j; // j >= i
-                let val = dot_unrolled4(
-                    &self.r_inv_flat[i * k + start..i * k + k],
-                    &self.r_inv_flat[j * k + start..j * k + k],
-                );
-                xtx_inv.data[orig_i * k + orig_j] = val;
-                xtx_inv.data[orig_j * k + orig_i] = val;
-            }
-        }
+        let xtx_inv = invert_r_into_xtx_inv(
+            &r_mat.data,
+            k,
+            &perm,
+            &mut self.r_inv_flat,
+            &mut self.e_col,
+            &mut self.sol_col,
+        )?;
 
         Ok(OlsSolution {
             coefficients,

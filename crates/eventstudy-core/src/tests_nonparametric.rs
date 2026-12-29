@@ -2,11 +2,56 @@
 //! and Cowan (1992) Generalized Sign Test.
 
 use crate::error::{EventstudyError, Result};
-use crate::linalg::{neumaier_add, neumaier_sum};
+use crate::linalg::{all_finite_unrolled4, neumaier_add, neumaier_sum};
 use crate::ols::EventEstimation;
 use crate::returns::EventReturnSeries;
 use crate::stats::{binomial_two_sided_p, normal_two_sided_p};
 use crate::types::{EventWindow, TestStatistic};
+
+/// Maps any finite `f64` (normalizing `-0.0` to `+0.0`) onto an order-preserving `u64`
+/// for single-instruction unsigned comparisons in sorting and exact tie detection.
+#[inline]
+fn f64_to_sortable_u64(v: f64) -> u64 {
+    let x = if v == 0.0 { 0.0 } else { v };
+    let bits = x.to_bits();
+    let mask = (((bits as i64) >> 63) as u64) | (1u64 << 63);
+    bits ^ mask
+}
+
+/// Checks whether a strictly increasing slice forms a contiguous `first..=last` range.
+#[inline]
+fn is_contiguous_range(days: &[usize]) -> bool {
+    match (days.first(), days.last()) {
+        (Some(&first), Some(&last)) => last >= first && (last - first + 1) == days.len(),
+        _ => true,
+    }
+}
+
+/// Branch-free 4x-unrolled positive count over finite values (`Err` on any `NaN`/`±inf`).
+#[inline]
+fn count_positive_checked_unrolled4(xs: &[f64]) -> Option<usize> {
+    const EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+    let (chunks, rem) = xs.as_chunks::<4>();
+    let mut pos = 0usize;
+    for &[x0, x1, x2, x3] in chunks {
+        let non_finite = ((x0.to_bits() & EXP_MASK) == EXP_MASK)
+            | ((x1.to_bits() & EXP_MASK) == EXP_MASK)
+            | ((x2.to_bits() & EXP_MASK) == EXP_MASK)
+            | ((x3.to_bits() & EXP_MASK) == EXP_MASK);
+        if non_finite {
+            return None;
+        }
+        pos +=
+            (x0 > 0.0) as usize + (x1 > 0.0) as usize + (x2 > 0.0) as usize + (x3 > 0.0) as usize;
+    }
+    for &v in rem {
+        if (v.to_bits() & EXP_MASK) == EXP_MASK {
+            return None;
+        }
+        pos += (v > 0.0) as usize;
+    }
+    Some(pos)
+}
 
 /// Output of the Corrado (1989) / Corrado-Zivney (1992) non-parametric rank test.
 #[derive(Debug, Clone)]
@@ -77,10 +122,14 @@ pub fn corrado_rank_test(
     }
 
     // First pass: validate per-event shapes and determine global relative-day span [min_rel, max_rel]
-    // so each worker thread accumulates directly into flat L1-resident arrays (zero BTreeMap / Vec<Vec>).
+    // using O(1) endpoint checks on contiguous estimation/event windows.
     let mut min_rel = isize::MAX;
     let mut max_rel = isize::MIN;
     let mut event_day_indices = Vec::with_capacity(n);
+    let mut est_contig = Vec::with_capacity(n);
+    let mut ev_contig = Vec::with_capacity(n);
+    let mut common_len: Option<usize> = None;
+    let mut all_same_len = true;
 
     for (est, ev) in estimations.iter().zip(event_returns.iter()) {
         if est.est_calendar_indices.len() != est.residuals.len() {
@@ -129,15 +178,42 @@ pub fn corrado_rank_test(
                 required: 2,
             });
         }
-
-        for &tau in &ev.relative_days {
-            min_rel = min_rel.min(tau);
-            max_rel = max_rel.max(tau);
+        match common_len {
+            None => common_len = Some(total_len),
+            Some(l) if l != total_len => all_same_len = false,
+            _ => {}
         }
-        for &cal_idx in &est.est_calendar_indices {
-            let rel = (cal_idx as isize) - event_day_idx;
-            min_rel = min_rel.min(rel);
-            max_rel = max_rel.max(rel);
+
+        let last_tau = ev.relative_days[ev.relative_days.len() - 1];
+        let ev_is_contig =
+            last_tau >= first_tau && (last_tau - first_tau + 1) as usize == ev.relative_days.len();
+        ev_contig.push(ev_is_contig);
+        if ev_is_contig {
+            min_rel = min_rel.min(first_tau);
+            max_rel = max_rel.max(last_tau);
+        } else {
+            for &tau in &ev.relative_days {
+                min_rel = min_rel.min(tau);
+                max_rel = max_rel.max(tau);
+            }
+        }
+
+        let est_is_contig = is_contiguous_range(&est.est_calendar_indices);
+        est_contig.push(est_is_contig);
+        if est_is_contig {
+            if let (Some(&e0), Some(&e1)) = (
+                est.est_calendar_indices.first(),
+                est.est_calendar_indices.last(),
+            ) {
+                min_rel = min_rel.min((e0 as isize) - event_day_idx);
+                max_rel = max_rel.max((e1 as isize) - event_day_idx);
+            }
+        } else {
+            for &cal_idx in &est.est_calendar_indices {
+                let rel = (cal_idx as isize) - event_day_idx;
+                min_rel = min_rel.min(rel);
+                max_rel = max_rel.max(rel);
+            }
         }
     }
 
@@ -152,130 +228,296 @@ pub fn corrado_rank_test(
 
     let threads = num_threads.max(1).min(n);
     let chunk_size = n.div_ceil(threads);
+    let balanced_len = if all_same_len { common_len } else { None };
 
-    type ThreadRankAccum = (Vec<f64>, Vec<f64>, Vec<usize>);
+    let (u_tildes, total_counts, t_rel, s_u) = if let Some(expected_len) = balanced_len {
+        // Exact integer two-rank accumulation: 2 * r_k = (i + 1 + j) is an exact integer,
+        // eliminating per-element neumaier_add branches and guaranteeing thread-count invariance.
+        type BalancedAccum = (Vec<u64>, Vec<usize>);
+        let worker_accums: Result<Vec<BalancedAccum>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            let est_contig_ref = &est_contig;
+            let ev_contig_ref = &ev_contig;
+            for chunk_idx in 0..threads {
+                let start = chunk_idx * chunk_size;
+                if start >= n {
+                    break;
+                }
+                let end = (start + chunk_size).min(n);
+                let est_chunk = &estimations[start..end];
+                let ev_chunk = &event_returns[start..end];
+                let ev_day_chunk = &event_day_indices[start..end];
+                let ec_chunk = &est_contig_ref[start..end];
+                let wc_chunk = &ev_contig_ref[start..end];
+                handles.push(scope.spawn(move || -> Result<BalancedAccum> {
+                    let mut local_two_ranks = vec![0_u64; span];
+                    let mut local_counts = vec![0usize; span];
+                    let mut pairs: Vec<(u64, usize)> = Vec::with_capacity(expected_len);
 
-    // Parallel per-event sorting and mid-ranking over C_i = E_i U W_i using a single
-    // reused (value, rel_slot) scratch buffer per worker thread and flat L1 accumulators.
-    let worker_accums: Result<Vec<ThreadRankAccum>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for chunk_idx in 0..threads {
-            let start = chunk_idx * chunk_size;
-            if start >= n {
-                break;
-            }
-            let end = (start + chunk_size).min(n);
-            let est_chunk = &estimations[start..end];
-            let ev_chunk = &event_returns[start..end];
-            let ev_day_chunk = &event_day_indices[start..end];
-            handles.push(scope.spawn(move || -> Result<ThreadRankAccum> {
-                let mut local_sums = vec![0.0_f64; span];
-                let mut local_comps = vec![0.0_f64; span];
-                let mut local_counts = vec![0usize; span];
-                let mut pairs: Vec<(f64, usize)> = Vec::with_capacity(span);
-
-                for ((est, ev), &event_day_idx) in est_chunk
-                    .iter()
-                    .zip(ev_chunk.iter())
-                    .zip(ev_day_chunk.iter())
-                {
-                    pairs.clear();
-                    for (&cal_idx, &resid) in
-                        est.est_calendar_indices.iter().zip(est.residuals.iter())
+                    for ((((est, ev), &event_day_idx), &est_c), &ev_c) in est_chunk
+                        .iter()
+                        .zip(ev_chunk.iter())
+                        .zip(ev_day_chunk.iter())
+                        .zip(ec_chunk.iter())
+                        .zip(wc_chunk.iter())
                     {
-                        if !resid.is_finite() {
+                        if !all_finite_unrolled4(&est.residuals) {
                             return Err(EventstudyError::NonFiniteInput {
                                 context: "corrado_rank_test estimation residual".to_string(),
                             });
                         }
-                        let slot = ((cal_idx as isize) - event_day_idx - min_rel) as usize;
-                        pairs.push((resid, slot));
-                    }
-                    for (&tau, &ar) in ev.relative_days.iter().zip(ev.abnormal_returns.iter()) {
-                        if !ar.is_finite() {
+                        if !all_finite_unrolled4(&ev.abnormal_returns) {
                             return Err(EventstudyError::NonFiniteInput {
                                 context: "corrado_rank_test abnormal return".to_string(),
                             });
                         }
-                        let slot = (tau - min_rel) as usize;
-                        pairs.push((ar, slot));
-                    }
-
-                    let total_len = pairs.len();
-                    pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-
-                    let denom = (total_len + 1) as f64;
-                    let mut i = 0usize;
-                    while i < total_len {
-                        let val_i = pairs[i].0;
-                        let mut j = i + 1;
-                        while j < total_len && pairs[j].0 == val_i {
-                            j += 1;
+                        pairs.clear();
+                        if est_c {
+                            if let Some(&first_est) = est.est_calendar_indices.first() {
+                                let base =
+                                    ((first_est as isize) - event_day_idx - min_rel) as usize;
+                                for (off, &resid) in est.residuals.iter().enumerate() {
+                                    pairs.push((f64_to_sortable_u64(resid), base + off));
+                                }
+                            }
+                        } else {
+                            for (&cal_idx, &resid) in
+                                est.est_calendar_indices.iter().zip(est.residuals.iter())
+                            {
+                                let slot = ((cal_idx as isize) - event_day_idx - min_rel) as usize;
+                                pairs.push((f64_to_sortable_u64(resid), slot));
+                            }
                         }
-                        let u_centered = (0.5 * ((i + 1 + j) as f64)) / denom - 0.5;
-                        for &(_, slot) in &pairs[i..j] {
-                            neumaier_add(&mut local_sums[slot], &mut local_comps[slot], u_centered);
-                            local_counts[slot] += 1;
+                        if ev_c {
+                            let base = (ev.relative_days[0] - min_rel) as usize;
+                            for (off, &ar) in ev.abnormal_returns.iter().enumerate() {
+                                pairs.push((f64_to_sortable_u64(ar), base + off));
+                            }
+                        } else {
+                            for (&tau, &ar) in
+                                ev.relative_days.iter().zip(ev.abnormal_returns.iter())
+                            {
+                                let slot = (tau - min_rel) as usize;
+                                pairs.push((f64_to_sortable_u64(ar), slot));
+                            }
                         }
-                        i = j;
+
+                        pairs.sort_unstable_by_key(|&(k, _)| k);
+                        let mut i = 0usize;
+                        while i < expected_len {
+                            let key_i = pairs[i].0;
+                            let mut j = i + 1;
+                            while j < expected_len && pairs[j].0 == key_i {
+                                j += 1;
+                            }
+                            let two_rank = (i + 1 + j) as u64;
+                            for &(_, slot) in &pairs[i..j] {
+                                local_two_ranks[slot] += two_rank;
+                                local_counts[slot] += 1;
+                            }
+                            i = j;
+                        }
                     }
-                }
-                Ok((local_sums, local_comps, local_counts))
-            }));
-        }
+                    Ok((local_two_ranks, local_counts))
+                }));
+            }
 
-        let mut all = Vec::with_capacity(handles.len());
-        for handle in handles {
-            let acc = handle
-                .join()
-                .map_err(|_| EventstudyError::InvalidParameter {
-                    name: "corrado_rank_worker",
-                    message: "worker thread panicked during Corrado ranking".to_string(),
-                })??;
-            all.push(acc);
-        }
-        Ok(all)
-    });
+            let mut all = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let acc = handle
+                    .join()
+                    .map_err(|_| EventstudyError::InvalidParameter {
+                        name: "corrado_rank_worker",
+                        message: "worker thread panicked during Corrado ranking".to_string(),
+                    })??;
+                all.push(acc);
+            }
+            Ok(all)
+        });
 
-    let mut total_sums = vec![0.0_f64; span];
-    let mut total_comps = vec![0.0_f64; span];
-    let mut total_counts = vec![0usize; span];
-    for (ls, lc, ln) in worker_accums? {
-        for slot in 0..span {
-            if ln[slot] > 0 {
-                neumaier_add(
-                    &mut total_sums[slot],
-                    &mut total_comps[slot],
-                    ls[slot] + lc[slot],
-                );
-                total_counts[slot] += ln[slot];
+        let mut total_two_ranks = vec![0_u64; span];
+        let mut total_counts = vec![0usize; span];
+        for (tr, lc) in worker_accums? {
+            for slot in 0..span {
+                total_two_ranks[slot] += tr[slot];
+                total_counts[slot] += lc[slot];
             }
         }
-    }
 
-    let mut u_tildes = vec![0.0_f64; span];
-    let mut t_rel = 0usize;
-    let mut sq_sum = 0.0_f64;
-    let mut sq_comp = 0.0_f64;
-    for slot in 0..span {
-        let nr = total_counts[slot];
-        if nr > 0 {
-            let u_tilde = (total_sums[slot] + total_comps[slot]) / (nr as f64).sqrt();
-            u_tildes[slot] = u_tilde;
-            neumaier_add(&mut sq_sum, &mut sq_comp, u_tilde * u_tilde);
-            t_rel += 1;
+        let two_denom = 2.0 * ((expected_len + 1) as f64);
+        let mut u_tildes = vec![0.0_f64; span];
+        let mut t_rel = 0usize;
+        let mut sq_sum = 0.0_f64;
+        let mut sq_comp = 0.0_f64;
+        for slot in 0..span {
+            let nr = total_counts[slot];
+            if nr > 0 {
+                let sum_u = (total_two_ranks[slot] as f64) / two_denom - 0.5 * (nr as f64);
+                let u_tilde = sum_u / (nr as f64).sqrt();
+                u_tildes[slot] = u_tilde;
+                neumaier_add(&mut sq_sum, &mut sq_comp, u_tilde * u_tilde);
+                t_rel += 1;
+            }
         }
-    }
+        if t_rel == 0 {
+            return Err(EventstudyError::InsufficientObservations {
+                context: "corrado_rank_test combined relative days".to_string(),
+                found: 0,
+                required: 1,
+            });
+        }
+        let s_u = ((sq_sum + sq_comp) / (t_rel as f64)).sqrt();
+        (u_tildes, total_counts, t_rel, s_u)
+    } else {
+        type ThreadRankAccum = (Vec<f64>, Vec<f64>, Vec<usize>);
+        let worker_accums: Result<Vec<ThreadRankAccum>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            let est_contig_ref = &est_contig;
+            let ev_contig_ref = &ev_contig;
+            for chunk_idx in 0..threads {
+                let start = chunk_idx * chunk_size;
+                if start >= n {
+                    break;
+                }
+                let end = (start + chunk_size).min(n);
+                let est_chunk = &estimations[start..end];
+                let ev_chunk = &event_returns[start..end];
+                let ev_day_chunk = &event_day_indices[start..end];
+                let ec_chunk = &est_contig_ref[start..end];
+                let wc_chunk = &ev_contig_ref[start..end];
+                handles.push(scope.spawn(move || -> Result<ThreadRankAccum> {
+                    let mut local_sums = vec![0.0_f64; span];
+                    let mut local_comps = vec![0.0_f64; span];
+                    let mut local_counts = vec![0usize; span];
+                    let mut pairs: Vec<(u64, usize)> = Vec::with_capacity(span);
 
-    if t_rel == 0 {
-        return Err(EventstudyError::InsufficientObservations {
-            context: "corrado_rank_test combined relative days".to_string(),
-            found: 0,
-            required: 1,
+                    for ((((est, ev), &event_day_idx), &est_c), &ev_c) in est_chunk
+                        .iter()
+                        .zip(ev_chunk.iter())
+                        .zip(ev_day_chunk.iter())
+                        .zip(ec_chunk.iter())
+                        .zip(wc_chunk.iter())
+                    {
+                        if !all_finite_unrolled4(&est.residuals) {
+                            return Err(EventstudyError::NonFiniteInput {
+                                context: "corrado_rank_test estimation residual".to_string(),
+                            });
+                        }
+                        if !all_finite_unrolled4(&ev.abnormal_returns) {
+                            return Err(EventstudyError::NonFiniteInput {
+                                context: "corrado_rank_test abnormal return".to_string(),
+                            });
+                        }
+                        pairs.clear();
+                        if est_c {
+                            if let Some(&first_est) = est.est_calendar_indices.first() {
+                                let base =
+                                    ((first_est as isize) - event_day_idx - min_rel) as usize;
+                                for (off, &resid) in est.residuals.iter().enumerate() {
+                                    pairs.push((f64_to_sortable_u64(resid), base + off));
+                                }
+                            }
+                        } else {
+                            for (&cal_idx, &resid) in
+                                est.est_calendar_indices.iter().zip(est.residuals.iter())
+                            {
+                                let slot = ((cal_idx as isize) - event_day_idx - min_rel) as usize;
+                                pairs.push((f64_to_sortable_u64(resid), slot));
+                            }
+                        }
+                        if ev_c {
+                            let base = (ev.relative_days[0] - min_rel) as usize;
+                            for (off, &ar) in ev.abnormal_returns.iter().enumerate() {
+                                pairs.push((f64_to_sortable_u64(ar), base + off));
+                            }
+                        } else {
+                            for (&tau, &ar) in
+                                ev.relative_days.iter().zip(ev.abnormal_returns.iter())
+                            {
+                                let slot = (tau - min_rel) as usize;
+                                pairs.push((f64_to_sortable_u64(ar), slot));
+                            }
+                        }
+
+                        let total_len = pairs.len();
+                        pairs.sort_unstable_by_key(|&(k, _)| k);
+
+                        let denom = (total_len + 1) as f64;
+                        let mut i = 0usize;
+                        while i < total_len {
+                            let key_i = pairs[i].0;
+                            let mut j = i + 1;
+                            while j < total_len && pairs[j].0 == key_i {
+                                j += 1;
+                            }
+                            let u_centered = (0.5 * ((i + 1 + j) as f64)) / denom - 0.5;
+                            for &(_, slot) in &pairs[i..j] {
+                                neumaier_add(
+                                    &mut local_sums[slot],
+                                    &mut local_comps[slot],
+                                    u_centered,
+                                );
+                                local_counts[slot] += 1;
+                            }
+                            i = j;
+                        }
+                    }
+                    Ok((local_sums, local_comps, local_counts))
+                }));
+            }
+
+            let mut all = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let acc = handle
+                    .join()
+                    .map_err(|_| EventstudyError::InvalidParameter {
+                        name: "corrado_rank_worker",
+                        message: "worker thread panicked during Corrado ranking".to_string(),
+                    })??;
+                all.push(acc);
+            }
+            Ok(all)
         });
-    }
 
-    let s_u = ((sq_sum + sq_comp) / (t_rel as f64)).sqrt();
+        let mut total_sums = vec![0.0_f64; span];
+        let mut total_comps = vec![0.0_f64; span];
+        let mut total_counts = vec![0usize; span];
+        for (ls, lc, ln) in worker_accums? {
+            for slot in 0..span {
+                if ln[slot] > 0 {
+                    neumaier_add(
+                        &mut total_sums[slot],
+                        &mut total_comps[slot],
+                        ls[slot] + lc[slot],
+                    );
+                    total_counts[slot] += ln[slot];
+                }
+            }
+        }
+
+        let mut u_tildes = vec![0.0_f64; span];
+        let mut t_rel = 0usize;
+        let mut sq_sum = 0.0_f64;
+        let mut sq_comp = 0.0_f64;
+        for slot in 0..span {
+            let nr = total_counts[slot];
+            if nr > 0 {
+                let u_tilde = (total_sums[slot] + total_comps[slot]) / (nr as f64).sqrt();
+                u_tildes[slot] = u_tilde;
+                neumaier_add(&mut sq_sum, &mut sq_comp, u_tilde * u_tilde);
+                t_rel += 1;
+            }
+        }
+        if t_rel == 0 {
+            return Err(EventstudyError::InsufficientObservations {
+                context: "corrado_rank_test combined relative days".to_string(),
+                found: 0,
+                required: 1,
+            });
+        }
+        let s_u = ((sq_sum + sq_comp) / (t_rel as f64)).sqrt();
+        (u_tildes, total_counts, t_rel, s_u)
+    };
     if !s_u.is_finite() || s_u <= 0.0 {
         return Err(EventstudyError::DegenerateVariance {
             context: "corrado_rank_test S(U)".to_string(),
@@ -340,11 +582,22 @@ pub fn corrado_rank_test(
 }
 
 /// Computes the Cowan (1992) Generalized Sign Test for both cumulative `CAR_i`
-/// and every relative day in the event window.
+/// and every relative day in the event window (single-threaded convenience wrapper).
 pub fn cowan_generalized_sign_test(
     estimations: &[EventEstimation],
     event_returns: &[EventReturnSeries],
     event_window: EventWindow,
+) -> Result<GeneralizedSignResult> {
+    cowan_generalized_sign_test_with_threads(estimations, event_returns, event_window, 1)
+}
+
+/// Computes the Cowan (1992) Generalized Sign Test using up to `num_threads` workers
+/// for the per-event estimation-window positive-fraction scan.
+pub(crate) fn cowan_generalized_sign_test_with_threads(
+    estimations: &[EventEstimation],
+    event_returns: &[EventReturnSeries],
+    event_window: EventWindow,
+    num_threads: usize,
 ) -> Result<GeneralizedSignResult> {
     let n = estimations.len();
     if n != event_returns.len() {
@@ -368,31 +621,59 @@ pub fn cowan_generalized_sign_test(
         });
     }
 
-    let mut p_hat_per_event = Vec::with_capacity(n);
-    for est in estimations {
-        if est.residuals.is_empty() {
-            return Err(EventstudyError::InsufficientObservations {
-                context: format!("cowan_generalized_sign_test for '{}'", est.event_id),
-                found: 0,
-                required: 1,
-            });
-        }
-        let mut pos_est = 0usize;
-        for &e in &est.residuals {
-            if !e.is_finite() {
-                return Err(EventstudyError::NonFiniteInput {
+    let compute_chunk = |est_slice: &[EventEstimation]| -> Result<Vec<f64>> {
+        let mut out = Vec::with_capacity(est_slice.len());
+        for est in est_slice {
+            if est.residuals.is_empty() {
+                return Err(EventstudyError::InsufficientObservations {
+                    context: format!("cowan_generalized_sign_test for '{}'", est.event_id),
+                    found: 0,
+                    required: 1,
+                });
+            }
+            let pos_est = count_positive_checked_unrolled4(&est.residuals).ok_or_else(|| {
+                EventstudyError::NonFiniteInput {
                     context: format!(
                         "cowan_generalized_sign_test estimation residual for '{}'",
                         est.event_id
                     ),
-                });
-            }
-            if e > 0.0 {
-                pos_est += 1;
-            }
+                }
+            })?;
+            out.push((pos_est as f64) / (est.residuals.len() as f64));
         }
-        p_hat_per_event.push((pos_est as f64) / (est.residuals.len() as f64));
-    }
+        Ok(out)
+    };
+
+    let threads = if n >= 512 {
+        num_threads.max(1).min(n / 128).max(1)
+    } else {
+        1
+    };
+
+    let p_hat_per_event: Vec<f64> = if threads == 1 {
+        compute_chunk(estimations)?
+    } else {
+        let chunk_size = n.div_ceil(threads);
+        let parts: Result<Vec<Vec<f64>>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for chunk in estimations.chunks(chunk_size) {
+                handles.push(scope.spawn(move || compute_chunk(chunk)));
+            }
+            let mut all = Vec::with_capacity(handles.len());
+            for h in handles {
+                all.push(h.join().map_err(|_| EventstudyError::InvalidParameter {
+                    name: "cowan_gsign_worker",
+                    message: "worker thread panicked during Cowan sign count".to_string(),
+                })??);
+            }
+            Ok(all)
+        });
+        let mut merged = Vec::with_capacity(n);
+        for part in parts? {
+            merged.extend(part);
+        }
+        merged
+    };
 
     let p_hat = neumaier_sum(p_hat_per_event.iter().copied()) / (n as f64);
     if !p_hat.is_finite() || p_hat <= 0.0 || p_hat >= 1.0 {

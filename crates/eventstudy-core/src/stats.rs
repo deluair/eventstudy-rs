@@ -6,7 +6,9 @@
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use crate::error::{EventstudyError, Result};
-use crate::linalg::{mean_two_pass_unrolled4, moments_2_3_centered_unrolled4};
+use crate::linalg::{
+    mean_two_pass_unrolled4, moments_2_3_centered_unrolled4, moments_from_approx_mean_unrolled4,
+};
 
 /// Summary of the first three sample moments of a cross-section.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -564,6 +566,55 @@ pub fn binomial_two_sided_p(w: usize, n: usize, p: f64) -> Result<f64> {
 
     let obs_lp = log_pmf(w)?;
     let threshold = obs_lp + 1e-12;
+
+    // For large n, use unimodal binary search for the opposite tail cutoff plus exact
+    // regularized incomplete beta tail probabilities: O(log n) instead of O(n) ln_gamma calls.
+    if n > 256 {
+        let k_mode = (((n + 1) as f64) * p).floor() as usize;
+        let k_mode = k_mode.min(n);
+        let mode_lp = log_pmf(k_mode)?;
+        if mode_lp <= threshold {
+            return Ok(1.0);
+        }
+        if w <= k_mode {
+            let p_left = binomial_cdf(w, n, p)?;
+            let mut lo = k_mode;
+            let mut hi = n;
+            let p_right = if log_pmf(n)? > threshold {
+                0.0
+            } else {
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if log_pmf(mid)? <= threshold {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                regularized_incomplete_beta(p, lo as f64, (n - lo + 1) as f64)?
+            };
+            return Ok((p_left + p_right).clamp(0.0, 1.0));
+        } else {
+            let p_right = regularized_incomplete_beta(p, w as f64, (n - w + 1) as f64)?;
+            let mut lo = 0usize;
+            let mut hi = k_mode;
+            let p_left = if log_pmf(0)? > threshold {
+                0.0
+            } else {
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2);
+                    if log_pmf(mid)? <= threshold {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                binomial_cdf(lo, n, p)?
+            };
+            return Ok((p_left + p_right).clamp(0.0, 1.0));
+        }
+    }
+
     let mut sum = 0.0_f64;
     let mut comp = 0.0_f64;
     for k in 0..=n {
@@ -616,6 +667,31 @@ pub fn mid_ranks(values: &[f64]) -> Result<Vec<f64>> {
         i = j;
     }
     Ok(ranks)
+}
+
+/// Fast single-pass sample moments on pre-validated finite observations (`n >= 2`)
+/// when an approximate mean `m0` (e.g., accumulated during sample fill) is already known.
+/// Falls back automatically to [`sample_moments_finite`] if cancellation exceeds 1 bit
+/// or values lie outside unscaled floating-point bounds.
+#[inline]
+pub(crate) fn sample_moments_finite_with_approx_mean(values: &[f64], m0: f64) -> SampleMoments {
+    if let Some((mean, m2, m3)) = moments_from_approx_mean_unrolled4(values, m0) {
+        let n = values.len();
+        let nf = n as f64;
+        let variance = m2 / ((n - 1) as f64);
+        let std_dev = variance.sqrt();
+        if (1e-100..=1e100).contains(&std_dev) {
+            let skewness_lbt = m3 / (nf * std_dev * std_dev * std_dev);
+            return SampleMoments {
+                count: n,
+                mean,
+                variance,
+                std_dev,
+                skewness_lbt,
+            };
+        }
+    }
+    sample_moments_finite(values)
 }
 
 /// Fast zero-allocation sample moments on pre-validated finite observations (`n >= 2`),

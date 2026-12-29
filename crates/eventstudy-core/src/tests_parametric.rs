@@ -6,14 +6,16 @@ use std::collections::BTreeMap;
 
 use crate::error::{EventstudyError, Result};
 use crate::linalg::{
-    axpy_centered_unrolled4, dot_unrolled4, mean_and_norm_sq_centered_unrolled4, neumaier_add,
-    neumaier_sum, pearson_corr_unrolled4, sum_sq_unrolled4, Matrix,
+    add_unrolled4, all_finite_unrolled4, axpy_centered_unrolled4, axpy_unrolled4, dot_unrolled4,
+    mean_and_norm_sq_centered_unrolled4, neumaier_add, neumaier_sum, pearson_corr_unrolled4,
+    sum_and_sum_sq_unrolled4, sum_sq_unrolled4, Matrix,
 };
 use crate::ols::EventEstimation;
 use crate::returns::{BharEventResult, BharSummary, EventReturnSeries};
-use crate::rng::Xoshiro256PlusPlus;
+use crate::rng::{FastMod64, Xoshiro256PlusPlus};
 use crate::stats::{
-    normal_two_sided_p, sample_moments, sample_moments_finite, student_t_two_sided_p,
+    normal_two_sided_p, sample_moments, sample_moments_finite_with_approx_mean,
+    student_t_two_sided_p,
 };
 use crate::types::{KpOverlapWeighting, PatellScaling, StudyConfig, TestStatistic};
 
@@ -110,13 +112,15 @@ pub fn cross_sectional_t(values: &[f64]) -> Result<TestStatistic> {
 }
 
 /// Computes the estimation-window CDA time-series standard deviation `S_CDA` and
-/// active estimation-day count `L_1^*` using flat contiguous compensated buffers
-/// (zero `BTreeMap` or `Vec<Vec<f64>>` allocations).
+/// active estimation-day count `L_1^*` using contiguous difference-array counts and
+/// 4x-unrolled block-compensated sums (zero `BTreeMap` or `Vec<Vec<f64>>` allocations).
 fn compute_cda_std(
     estimations: &[EventEstimation],
     event_day_indices: Option<&[isize]>,
+    num_threads: usize,
 ) -> Result<(f64, usize)> {
-    if estimations.is_empty() {
+    let n = estimations.len();
+    if n == 0 {
         return Err(EventstudyError::InsufficientEvents {
             found: 0,
             required: 1,
@@ -125,7 +129,8 @@ fn compute_cda_std(
 
     let mut min_rel = isize::MAX;
     let mut max_rel = isize::MIN;
-    let mut ref_days = Vec::with_capacity(estimations.len());
+    let mut ref_days = Vec::with_capacity(n);
+    let mut is_contig_flags = Vec::with_capacity(n);
 
     for (idx, est) in estimations.iter().enumerate() {
         if est.est_calendar_indices.len() != est.residuals.len() {
@@ -139,24 +144,34 @@ fn compute_cda_std(
         }
         if est.est_calendar_indices.is_empty() {
             ref_days.push(0);
+            is_contig_flags.push(true);
             continue;
         }
+        let first_cal = est.est_calendar_indices[0];
         let last_cal = *est.est_calendar_indices.last().ok_or_else(|| {
             EventstudyError::InsufficientObservations {
                 context: format!("CDA estimation window for '{}'", est.event_id),
                 found: 0,
                 required: 1,
             }
-        })? as isize;
+        })?;
         let ref_day = match event_day_indices {
             Some(days) => days[idx],
-            None => last_cal,
+            None => last_cal as isize,
         };
         ref_days.push(ref_day);
-        for &cal_day in &est.est_calendar_indices {
-            let rel = (cal_day as isize) - ref_day;
-            min_rel = min_rel.min(rel);
-            max_rel = max_rel.max(rel);
+        let contig =
+            last_cal >= first_cal && (last_cal - first_cal + 1) == est.est_calendar_indices.len();
+        is_contig_flags.push(contig);
+        if contig {
+            min_rel = min_rel.min((first_cal as isize) - ref_day);
+            max_rel = max_rel.max((last_cal as isize) - ref_day);
+        } else {
+            for &cal_day in &est.est_calendar_indices {
+                let rel = (cal_day as isize) - ref_day;
+                min_rel = min_rel.min(rel);
+                max_rel = max_rel.max(rel);
+            }
         }
     }
 
@@ -169,19 +184,110 @@ fn compute_cda_std(
     }
 
     let span = (max_rel - min_rel + 1) as usize;
+    let threads = if n >= 512 {
+        num_threads.max(1).min(n / 128).max(1)
+    } else {
+        1
+    };
+
+    const FLUSH_BLOCK: usize = 256;
+    let run_range = |start: usize, end: usize| -> (Vec<f64>, Vec<f64>, Vec<isize>, Vec<usize>) {
+        let mut blk_sums = vec![0.0_f64; span];
+        let mut acc_sums = vec![0.0_f64; span];
+        let mut acc_comps = vec![0.0_f64; span];
+        let mut diff_counts = vec![0isize; span + 1];
+        let mut sparse_counts = vec![0usize; span];
+        let mut in_blk = 0usize;
+
+        for idx in start..end {
+            let est = &estimations[idx];
+            let m = est.residuals.len();
+            if m == 0 {
+                continue;
+            }
+            let ref_day = ref_days[idx];
+            if is_contig_flags[idx] && all_finite_unrolled4(&est.residuals) {
+                let base = ((est.est_calendar_indices[0] as isize) - ref_day - min_rel) as usize;
+                add_unrolled4(&mut blk_sums[base..base + m], &est.residuals);
+                diff_counts[base] += 1;
+                diff_counts[base + m] -= 1;
+            } else {
+                for (&cal_day, &resid) in est.est_calendar_indices.iter().zip(est.residuals.iter())
+                {
+                    if !resid.is_finite() {
+                        continue;
+                    }
+                    let slot = ((cal_day as isize) - ref_day - min_rel) as usize;
+                    blk_sums[slot] += resid;
+                    sparse_counts[slot] += 1;
+                }
+            }
+            in_blk += 1;
+            if in_blk == FLUSH_BLOCK {
+                for slot in 0..span {
+                    if blk_sums[slot] != 0.0 {
+                        neumaier_add(&mut acc_sums[slot], &mut acc_comps[slot], blk_sums[slot]);
+                        blk_sums[slot] = 0.0;
+                    }
+                }
+                in_blk = 0;
+            }
+        }
+        if in_blk > 0 {
+            for slot in 0..span {
+                if blk_sums[slot] != 0.0 {
+                    neumaier_add(&mut acc_sums[slot], &mut acc_comps[slot], blk_sums[slot]);
+                }
+            }
+        }
+        (acc_sums, acc_comps, diff_counts, sparse_counts)
+    };
+
     let mut sums = vec![0.0_f64; span];
     let mut comps = vec![0.0_f64; span];
     let mut counts = vec![0usize; span];
 
-    for (idx, est) in estimations.iter().enumerate() {
-        let ref_day = ref_days[idx];
-        for (&cal_day, &resid) in est.est_calendar_indices.iter().zip(est.residuals.iter()) {
-            if !resid.is_finite() {
-                continue;
+    if threads == 1 {
+        let (ls, lc, ldiff, lsp) = run_range(0, n);
+        let mut run_cnt = 0isize;
+        for slot in 0..span {
+            run_cnt += ldiff[slot];
+            sums[slot] = ls[slot];
+            comps[slot] = lc[slot];
+            counts[slot] = (run_cnt as usize) + lsp[slot];
+        }
+    } else {
+        let chunk_size = n.div_ceil(threads);
+        let partials = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for tid in 0..threads {
+                let s = tid * chunk_size;
+                if s >= n {
+                    break;
+                }
+                let e = (s + chunk_size).min(n);
+                handles.push(scope.spawn(move || run_range(s, e)));
             }
-            let slot = ((cal_day as isize) - ref_day - min_rel) as usize;
-            neumaier_add(&mut sums[slot], &mut comps[slot], resid);
-            counts[slot] += 1;
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                out.push(h.join());
+            }
+            out
+        });
+        for p in partials {
+            let (ls, lc, ldiff, lsp) = p.map_err(|_| EventstudyError::InvalidParameter {
+                name: "brown_warner_cda_worker",
+                message: "worker thread panicked during CDA accumulation".to_string(),
+            })?;
+            let mut run_cnt = 0isize;
+            for slot in 0..span {
+                run_cnt += ldiff[slot];
+                let c = (run_cnt as usize) + lsp[slot];
+                if c > 0 {
+                    neumaier_add(&mut sums[slot], &mut comps[slot], ls[slot] + lc[slot]);
+                    counts[slot] += c;
+                }
+            }
         }
     }
 
@@ -248,7 +354,7 @@ pub fn brown_warner_cda_t(
     caar_or_aar: f64,
     window_len: usize,
 ) -> Result<TestStatistic> {
-    let (s_cda, l1_star) = compute_cda_std(estimations, None)?;
+    let (s_cda, l1_star) = compute_cda_std(estimations, None, 1)?;
     cda_from_std(s_cda, l1_star, estimations.len(), caar_or_aar, window_len)
 }
 
@@ -451,20 +557,37 @@ fn sorted_intersection_count(a: &[usize], b: &[usize]) -> usize {
 }
 
 /// Fused 4x-unrolled SIMD normalization and accumulation directly into `acc`:
-/// `acc[k] += (x[k] - mean(x)) / ||x - mean(x)||_2`. Returns `true` if variance > 0.
+/// `acc[k] += (x[k] - mean(x)) / ||x - mean(x)||_2`.
+///
+/// Uses a single-pass `(sum, sum_sq)` fast path when cancellation is at most 1 bit
+/// (`norm_sq > 0.5 * sum_sq`), deferring subtraction of the scalar mean bias to the
+/// caller once per cohort (`Some(bias_delta)`). Falls back to exact two-pass centering
+/// otherwise (returning `Some(0.0)`), or `None` when variance is zero/non-finite.
 #[inline]
-fn accumulate_normalized_slice(x: &[f64], acc: &mut [f64]) -> bool {
+fn accumulate_normalized_slice(x: &[f64], acc: &mut [f64]) -> Option<f64> {
     let m = x.len();
     if m < 2 {
-        return false;
+        return None;
+    }
+    let (s1, s2) = sum_and_sum_sq_unrolled4(x);
+    let mf = m as f64;
+    let raw_norm_sq = s2 - (s1 * s1) / mf;
+    if raw_norm_sq > 0.5 * s2
+        && s2.is_finite()
+        && raw_norm_sq.is_finite()
+        && (1e-200..=1e200).contains(&raw_norm_sq)
+    {
+        let inv_norm = 1.0 / raw_norm_sq.sqrt();
+        axpy_unrolled4(&mut acc[..m], inv_norm, x);
+        return Some(inv_norm * (s1 / mf));
     }
     let (mean, norm_sq) = mean_and_norm_sq_centered_unrolled4(x);
     if !norm_sq.is_finite() || norm_sq <= 0.0 {
-        return false;
+        return None;
     }
     let inv_norm = 1.0 / norm_sq.sqrt();
     axpy_centered_unrolled4(&mut acc[..m], inv_norm, x, mean);
-    true
+    Some(0.0)
 }
 
 /// Gathers `residuals[positions[k]]` into `gather_buf` and fuses SIMD normalization into `acc`.
@@ -474,10 +597,10 @@ fn accumulate_normalized_subset(
     positions: &[usize],
     gather_buf: &mut Vec<f64>,
     acc: &mut [f64],
-) -> bool {
+) -> Option<f64> {
     let m = positions.len();
     if m < 2 {
-        return false;
+        return None;
     }
     gather_buf.clear();
     gather_buf.reserve(m.saturating_sub(gather_buf.capacity()));
@@ -753,12 +876,19 @@ pub fn kolari_pynnonen_correlation_summary(
                             sum_u.clear();
                             sum_u.resize(m_gg, 0.0);
                             let mut nonzero_count = 0usize;
+                            let mut bias_u = 0.0_f64;
                             for &i in &cg.members {
-                                if accumulate_normalized_slice(
+                                if let Some(b) = accumulate_normalized_slice(
                                     &estimations[i].residuals,
                                     &mut sum_u,
                                 ) {
                                     nonzero_count += 1;
+                                    bias_u += b;
+                                }
+                            }
+                            if bias_u != 0.0 {
+                                for v in &mut sum_u {
+                                    *v -= bias_u;
                                 }
                             }
                             let norm_sq = sum_sq_unrolled4(&sum_u);
@@ -802,13 +932,33 @@ pub fn kolari_pynnonen_correlation_summary(
                                     sum_v.clear();
                                     sum_v.resize(m_gh, 0.0);
 
+                                    let mut bias_u = 0.0_f64;
                                     for &i in &cg.members {
                                         let slice = &estimations[i].residuals[off_g..off_g + m_gh];
-                                        accumulate_normalized_slice(slice, &mut sum_u);
+                                        if let Some(b) =
+                                            accumulate_normalized_slice(slice, &mut sum_u)
+                                        {
+                                            bias_u += b;
+                                        }
                                     }
+                                    if bias_u != 0.0 {
+                                        for v in &mut sum_u {
+                                            *v -= bias_u;
+                                        }
+                                    }
+                                    let mut bias_v = 0.0_f64;
                                     for &j in &ch.members {
                                         let slice = &estimations[j].residuals[off_h..off_h + m_gh];
-                                        accumulate_normalized_slice(slice, &mut sum_v);
+                                        if let Some(b) =
+                                            accumulate_normalized_slice(slice, &mut sum_v)
+                                        {
+                                            bias_v += b;
+                                        }
+                                    }
+                                    if bias_v != 0.0 {
+                                        for v in &mut sum_v {
+                                            *v -= bias_v;
+                                        }
                                     }
 
                                     let dot = dot_unrolled4(&sum_u, &sum_v);
@@ -837,21 +987,37 @@ pub fn kolari_pynnonen_correlation_summary(
                                 sum_v.clear();
                                 sum_v.resize(m_gh, 0.0);
 
+                                let mut bias_u = 0.0_f64;
                                 for &i in &cg.members {
-                                    accumulate_normalized_subset(
+                                    if let Some(b) = accumulate_normalized_subset(
                                         &estimations[i].residuals,
                                         &pos_g,
                                         &mut gather_buf,
                                         &mut sum_u,
-                                    );
+                                    ) {
+                                        bias_u += b;
+                                    }
                                 }
+                                if bias_u != 0.0 {
+                                    for v in &mut sum_u {
+                                        *v -= bias_u;
+                                    }
+                                }
+                                let mut bias_v = 0.0_f64;
                                 for &j in &ch.members {
-                                    accumulate_normalized_subset(
+                                    if let Some(b) = accumulate_normalized_subset(
                                         &estimations[j].residuals,
                                         &pos_h,
                                         &mut gather_buf,
                                         &mut sum_v,
-                                    );
+                                    ) {
+                                        bias_v += b;
+                                    }
+                                }
+                                if bias_v != 0.0 {
+                                    for v in &mut sum_v {
+                                        *v -= bias_v;
+                                    }
                                 }
 
                                 let dot = dot_unrolled4(&sum_u, &sum_v);
@@ -1110,7 +1276,7 @@ pub fn run_parametric_tests(
     let caar = neumaier_sum(cars.iter().copied()) / (n as f64);
 
     let cs_t = cross_sectional_t(&cars)?;
-    let (s_cda, l1_star) = compute_cda_std(estimations, Some(&event_day_indices))?;
+    let (s_cda, l1_star) = compute_cda_std(estimations, Some(&event_day_indices), num_threads)?;
     let cda_t = cda_from_std(
         s_cda,
         l1_star,
@@ -1298,8 +1464,7 @@ pub fn bhar_skewness_adjusted_summary(
         let threads = num_threads.max(1).min(n_blocks);
         let base_rng = Xoshiro256PlusPlus::from_seed(seed);
 
-        let n_b_u64 = n as u64;
-        let rng_threshold = n_b_u64.wrapping_neg() % n_b_u64;
+        let fm = FastMod64::new(n as u64);
 
         let exceed_total: Result<usize> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
@@ -1309,6 +1474,8 @@ pub fn bhar_skewness_adjusted_summary(
                 handles.push(scope.spawn(move || -> Result<usize> {
                     let mut exceed = 0usize;
                     let mut sample = Vec::with_capacity(n_b);
+                    let quads = n_b / 4;
+                    let rem = n_b % 4;
                     let mut block_idx = tid;
                     while block_idx < n_blocks {
                         let start_rep = block_idx * BLOCK_SIZE;
@@ -1316,11 +1483,26 @@ pub fn bhar_skewness_adjusted_summary(
                         let mut rng = base_ref.fork_stream(block_idx as u64);
                         for _ in start_rep..end_rep {
                             sample.clear();
-                            for _ in 0..n_b {
-                                let idx = rng.next_usize_precomputed(n_b_u64, rng_threshold);
-                                sample.push(centered_ref[idx]);
+                            let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+                            for _ in 0..quads {
+                                let v0 = centered_ref[rng.next_usize_fast(&fm)];
+                                let v1 = centered_ref[rng.next_usize_fast(&fm)];
+                                let v2 = centered_ref[rng.next_usize_fast(&fm)];
+                                let v3 = centered_ref[rng.next_usize_fast(&fm)];
+                                sample.extend_from_slice(&[v0, v1, v2, v3]);
+                                s0 += v0;
+                                s1 += v1;
+                                s2 += v2;
+                                s3 += v3;
                             }
-                            let bm = sample_moments_finite(&sample);
+                            let mut sr = 0.0_f64;
+                            for _ in 0..rem {
+                                let v = centered_ref[rng.next_usize_fast(&fm)];
+                                sample.push(v);
+                                sr += v;
+                            }
+                            let m0 = (((s0 + s1) + (s2 + s3)) + sr) / n_bf;
+                            let bm = sample_moments_finite_with_approx_mean(&sample, m0);
                             let t_b = if bm.std_dev > 0.0 {
                                 let sb = bm.mean / bm.std_dev;
                                 let gb = bm.skewness_lbt;

@@ -390,22 +390,48 @@ pub fn aggregate_aar_caar(
     let mut counts = vec![0usize; n_days];
 
     // Pass 1: compensated sums in O(n_days) flat memory (zero Vec<Vec<f64>>).
+    // Uses block-level Neumaier compensation across 128-event batches to eliminate inner branches.
+    const BLOCK: usize = 128;
     let mut car_sum = 0.0_f64;
     let mut car_comp = 0.0_f64;
-    for ev in event_returns {
-        neumaier_add(&mut car_sum, &mut car_comp, ev.car);
-        for ((&tau, &ar), &sar) in ev
-            .relative_days
-            .iter()
-            .zip(ev.abnormal_returns.iter())
-            .zip(ev.standardized_ar.iter())
-        {
-            if tau >= event_window.start && tau <= event_window.end {
-                let idx = (tau - event_window.start) as usize;
-                neumaier_add(&mut ar_sum[idx], &mut ar_comp[idx], ar);
-                neumaier_add(&mut sar_sum[idx], &mut sar_comp[idx], sar);
-                counts[idx] += 1;
+    let mut ar_blk = vec![0.0_f64; n_days];
+    let mut sar_blk = vec![0.0_f64; n_days];
+
+    for chunk in event_returns.chunks(BLOCK) {
+        ar_blk.fill(0.0);
+        sar_blk.fill(0.0);
+        let mut car_blk = 0.0_f64;
+        for ev in chunk {
+            car_blk += ev.car;
+            let is_full_contig = ev.relative_days.len() == n_days
+                && ev.relative_days[0] == event_window.start
+                && ev.relative_days[n_days - 1] == event_window.end;
+            if is_full_contig {
+                for idx in 0..n_days {
+                    ar_blk[idx] += ev.abnormal_returns[idx];
+                    sar_blk[idx] += ev.standardized_ar[idx];
+                    counts[idx] += 1;
+                }
+            } else {
+                for ((&tau, &ar), &sar) in ev
+                    .relative_days
+                    .iter()
+                    .zip(ev.abnormal_returns.iter())
+                    .zip(ev.standardized_ar.iter())
+                {
+                    if tau >= event_window.start && tau <= event_window.end {
+                        let idx = (tau - event_window.start) as usize;
+                        ar_blk[idx] += ar;
+                        sar_blk[idx] += sar;
+                        counts[idx] += 1;
+                    }
+                }
             }
+        }
+        neumaier_add(&mut car_sum, &mut car_comp, car_blk);
+        for idx in 0..n_days {
+            neumaier_add(&mut ar_sum[idx], &mut ar_comp[idx], ar_blk[idx]);
+            neumaier_add(&mut sar_sum[idx], &mut sar_comp[idx], sar_blk[idx]);
         }
     }
 
@@ -422,13 +448,30 @@ pub fn aggregate_aar_caar(
     // Pass 2: compensated centered sum of squares for cross-sectional std dev.
     let mut ss_sum = vec![0.0_f64; n_days];
     let mut ss_comp = vec![0.0_f64; n_days];
-    for ev in event_returns {
-        for (&tau, &ar) in ev.relative_days.iter().zip(ev.abnormal_returns.iter()) {
-            if tau >= event_window.start && tau <= event_window.end {
-                let idx = (tau - event_window.start) as usize;
-                let d = ar - aars[idx];
-                neumaier_add(&mut ss_sum[idx], &mut ss_comp[idx], d * d);
+    let mut ss_blk = vec![0.0_f64; n_days];
+    for chunk in event_returns.chunks(BLOCK) {
+        ss_blk.fill(0.0);
+        for ev in chunk {
+            let is_full_contig = ev.relative_days.len() == n_days
+                && ev.relative_days[0] == event_window.start
+                && ev.relative_days[n_days - 1] == event_window.end;
+            if is_full_contig {
+                for idx in 0..n_days {
+                    let d = ev.abnormal_returns[idx] - aars[idx];
+                    ss_blk[idx] += d * d;
+                }
+            } else {
+                for (&tau, &ar) in ev.relative_days.iter().zip(ev.abnormal_returns.iter()) {
+                    if tau >= event_window.start && tau <= event_window.end {
+                        let idx = (tau - event_window.start) as usize;
+                        let d = ar - aars[idx];
+                        ss_blk[idx] += d * d;
+                    }
+                }
             }
+        }
+        for idx in 0..n_days {
+            neumaier_add(&mut ss_sum[idx], &mut ss_comp[idx], ss_blk[idx]);
         }
     }
 

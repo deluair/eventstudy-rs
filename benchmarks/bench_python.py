@@ -918,6 +918,7 @@ def main() -> None:
     last_scale["cold_compute_ms"] = cold_res["compute_ms"]
     last_scale["warm_runs_ms"] = warm_runs_ms
     last_scale["median_ms"] = median_ms
+    last_scale["scale_ms_median"] = median_ms
     last_scale["min_ms"] = float(np.min(warm_runs_ms))
     last_scale["max_ms"] = float(np.max(warm_runs_ms))
     last_scale["total_ms"] = s_panel["load_ms"] + median_ms
@@ -932,6 +933,7 @@ def main() -> None:
         "numpy_version": np.__version__,
         "pandas_version": pd.__version__,
         "statsmodels_version": sm.__version__,
+        "scale_ms_median": median_ms,
         "parity": parity_res,
         "scale": last_scale,
     }
@@ -942,6 +944,7 @@ def main() -> None:
     # Compact summary to stdout (full details live in python_results.json).
     summary = {
         "output": str(args.output),
+        "scale_ms_median": median_ms,
         "parity": {
             "n_included": parity_res["n_included"],
             "load_ms": round(parity_res["load_ms"], 3),

@@ -39,6 +39,51 @@ pub struct Xoshiro256PlusPlus {
     cached_normal: Option<f64>,
 }
 
+/// Precomputed reciprocal reducer replacing slow runtime `u64` division in `r % bound`
+/// with bit-identical multiply-shift + single branchless conditional subtract.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FastMod64 {
+    bound: u64,
+    threshold: u64,
+    magic: u64,
+    is_pow2: bool,
+}
+
+impl FastMod64 {
+    #[inline]
+    pub(crate) fn new(bound: u64) -> Self {
+        debug_assert!(bound >= 1);
+        let is_pow2 = bound.is_power_of_two();
+        let threshold = bound.wrapping_neg() % bound;
+        let magic = if bound >= 2 {
+            ((1u128 << 64) / (bound as u128)) as u64
+        } else {
+            0
+        };
+        Self {
+            bound,
+            threshold,
+            magic,
+            is_pow2,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rem(&self, r: u64) -> usize {
+        if self.is_pow2 {
+            return (r & (self.bound - 1)) as usize;
+        }
+        // For all b >= 2 and all r: u64, floor(r * floor(2^64 / b) / 2^64) is in {r/b - 1, r/b},
+        // so r - q * b lies in [0, 2b) and one subtract yields exact r % b.
+        let q = ((r as u128 * self.magic as u128) >> 64) as u64;
+        let mut rem = r.wrapping_sub(q.wrapping_mul(self.bound));
+        if rem >= self.bound {
+            rem -= self.bound;
+        }
+        rem as usize
+    }
+}
+
 impl Xoshiro256PlusPlus {
     /// Constructs a new generator seeded via [`SplitMix64`].
     pub fn from_seed(seed: u64) -> Self {
@@ -211,19 +256,18 @@ impl Xoshiro256PlusPlus {
                 message: "upper bound for uniform integer sampling must be >= 1".to_string(),
             });
         }
-        let b = bound as u64;
-        let threshold = b.wrapping_neg() % b;
-        Ok(self.next_usize_precomputed(b, threshold))
+        let fm = FastMod64::new(bound as u64);
+        Ok(self.next_usize_fast(&fm))
     }
 
     /// Generates an unbiased uniform integer in `0..b` using a caller-hoisted
-    /// rejection threshold `b.wrapping_neg() % b` (bit-identical to [`Self::next_usize`]).
+    /// [`FastMod64`] reciprocal reducer (bit-identical to [`Self::next_usize`]).
     #[inline]
-    pub(crate) fn next_usize_precomputed(&mut self, b: u64, threshold: u64) -> usize {
+    pub(crate) fn next_usize_fast(&mut self, fm: &FastMod64) -> usize {
         loop {
             let r = self.next_u64();
-            if r >= threshold {
-                return (r % b) as usize;
+            if r >= fm.threshold {
+                return fm.rem(r);
             }
         }
     }
