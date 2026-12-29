@@ -1,0 +1,9 @@
+[package]
+name = "eventstudy-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Core pure-Rust corporate finance event study engine (FF5, BHAR, Patell, BMP, Kolari-Pynnonen, Corrado rank, Cowan sign, Calendar-Time Alpha)"
+
+[dependencies]

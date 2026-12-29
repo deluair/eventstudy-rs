@@ -1,0 +1,5 @@
+# Build artifacts
+/target/
+
+# Large generated benchmark CSVs (>500 KB must never be committed)
+/benchmarks/data/
